@@ -1,0 +1,3 @@
+[console_scripts]
+voiceiq-cli = voiceiq.cli:main
+voiceiq-nothing-mcp = voiceiq.nothing_mcp_server:main

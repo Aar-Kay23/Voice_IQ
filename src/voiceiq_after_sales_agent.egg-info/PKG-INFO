@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: voiceiq-after-sales-agent
+Version: 0.1.0
+Summary: Terminal-testable voice customer-support agent orchestration with NOTHING DB and Jira MCP tools.
+Requires-Python: >=3.11
+Requires-Dist: mcp>=1.9.0
+Requires-Dist: mysql-connector-python>=9.0.0
+Requires-Dist: openai>=1.90.0
+Requires-Dist: pydantic>=2.7.0
+Requires-Dist: pydantic-settings>=2.3.0
+Requires-Dist: httpx>=0.27.0
+Provides-Extra: voice
+Requires-Dist: pipecat-ai>=0.0.70; extra == "voice"

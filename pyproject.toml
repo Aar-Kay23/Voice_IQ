@@ -1,0 +1,26 @@
+[project]
+name = "voiceiq-after-sales-agent"
+version = "0.1.0"
+description = "Terminal-testable voice customer-support agent orchestration with NOTHING DB and Jira MCP tools."
+requires-python = ">=3.11"
+dependencies = [
+  "mcp>=1.9.0",
+  "mysql-connector-python>=9.0.0",
+  "openai>=1.90.0",
+  "pydantic>=2.7.0",
+  "pydantic-settings>=2.3.0",
+  "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+voice = [
+  "pipecat-ai>=0.0.70",
+]
+
+[project.scripts]
+voiceiq-nothing-mcp = "voiceiq.nothing_mcp_server:main"
+voiceiq-cli = "voiceiq.cli:main"
+
+[tool.ruff]
+line-length = 100
+
