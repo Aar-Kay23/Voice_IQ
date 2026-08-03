@@ -6,8 +6,8 @@ import json
 from typing import Any
 
 from voiceiq.config import get_settings
-from voiceiq.models import CallContext, CallState, Customer, Ticket
-from voiceiq.prompt import load_system_prompt
+from voiceiq.models import CallContext, CallState, LeadProfile
+from voiceiq.prompt import load_inbound_prompt, load_outbound_prompt
 from voiceiq.tool_clients import ToolBroker
 from voiceiq.voice_providers import OpenAiTurnLlm
 
@@ -15,188 +15,98 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "identify_customer_by_phone",
-            "description": "Look up customer account profile and recent device/service jobsheet records using their registered mobile phone number.",
+            "name": "log_lead",
+            "description": "Log a lead's contact information when they show buying interest.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "phone_number": {
+                    "contact_info": {
                         "type": "string",
-                        "description": "The 10-digit mobile number given by the caller (e.g. '7095440783' or '9305841015')."
+                        "description": "The email or phone number of the lead."
                     }
                 },
-                "required": ["phone_number"],
+                "required": ["contact_info"],
             },
         },
     },
     {
         "type": "function",
         "function": {
-            "name": "identify_customer_by_name",
-            "description": "Look up customer account profile and recent device/service jobsheet records using their full name.",
+            "name": "log_open_question",
+            "description": "Log a question that cannot be answered from the Knowledge Base for later follow-up.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {
+                    "question": {
                         "type": "string",
-                        "description": "The customer's full name (e.g. 'Rohit Singh' or 'Aarav Sharma')."
+                        "description": "The exact question to be followed up on."
                     }
                 },
-                "required": ["name"],
+                "required": ["question"],
             },
         },
     },
     {
         "type": "function",
         "function": {
-            "name": "get_customer_history",
-            "description": "Fetch all previous after-sales service jobsheets (`jobsheet_data`) and repair records for a known customer ID.",
+            "name": "log_call_outcome",
+            "description": "Log the final outcome of the call.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "customer_id": {
+                    "outcome": {
                         "type": "string",
-                        "description": "The customer ID string (e.g. 'C237560' or 'CUST-1001')."
+                        "enum": ["declined", "interested - next step scheduled", "follow-up needed", "no answer", "other"],
+                        "description": "The outcome of the call."
                     }
                 },
-                "required": ["customer_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "pending_task_by_person",
-            "description": "Check if the customer already has open or pending after-sales support tickets in Jira under their name/account.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "person_name": {
-                        "type": "string",
-                        "description": "The customer's name or Jira account ID."
-                    }
-                },
-                "required": ["person_name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "create_issue",
-            "description": "Log a new after-sales Jira support ticket when the caller has a technical complaint or device issue.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "account_id": {
-                        "type": "string",
-                        "description": "The customer's Jira account ID or customer ID (if account ID not available)."
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": "Concise title of the issue and device (e.g. 'Nothing Ear - Left earbud low volume')."
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Detailed description of what the customer reported, including model and previous job numbers if relevant."
-                    },
-                    "priority": {
-                        "type": "string",
-                        "enum": ["Low", "Medium", "High"],
-                        "description": "Priority level based on severity or repeat issue status."
-                    },
-                },
-                "required": ["summary", "description", "priority"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "post_comment",
-            "description": "Add an update or comment to an existing open Jira support ticket.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "issue_key": {
-                        "type": "string",
-                        "description": "The Jira issue key (e.g. 'SUP-1234' or 'SCRUM-70')."
-                    },
-                    "body": {
-                        "type": "string",
-                        "description": "The comment text describing the customer's update or escalating notes."
-                    },
-                },
-                "required": ["issue_key", "body"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "set_priority",
-            "description": "Change or escalate the priority of an existing open Jira support ticket.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "issue_key": {
-                        "type": "string",
-                        "description": "The Jira issue key (e.g. 'SUP-1234' or 'SCRUM-70')."
-                    },
-                    "priority": {
-                        "type": "string",
-                        "enum": ["Low", "Medium", "High"],
-                        "description": "The new priority level."
-                    },
-                },
-                "required": ["issue_key", "priority"],
+                "required": ["outcome"],
             },
         },
     },
 ]
 
 
-class SupportCallOrchestrator:
-    def __init__(self, tools: ToolBroker, client_name: str = "Nothing Customer Care Center") -> None:
+class BaseSalesOrchestrator:
+    def __init__(self, tools: ToolBroker) -> None:
         self.tools = tools
-        self.client_name = client_name
         self.context = CallContext()
-        self.system_prompt = load_system_prompt()
         self.llm = OpenAiTurnLlm(get_settings())
-        self.messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
+        self.messages: list[dict[str, Any]] = []
         self._tools_schema = OPENAI_TOOLS
 
-    async def start(self) -> str:
-        if self.context.customer and self.context.customer.name:
-            self.context.state = CallState.NEW_TICKET
-            prod_name = (
-                self.context.customer.product_info.get("spoken_product")
-                or self.context.customer.product_info.get("product_name")
-                or "device"
-            )
-            msg = f"Hello {self.context.customer.name}, I can see your {prod_name} on record. Please tell me what issue you are facing today."
-            self.messages.append({"role": "assistant", "content": msg})
-            return msg
+    from typing import AsyncGenerator
 
-        self.context.state = CallState.IDENTIFY
-        greeting = (
-            f"Hello, thank you for calling {self.client_name} support. "
-            "Could I have your registered mobile number to look up your account?"
-        )
-        self.messages.append({"role": "assistant", "content": greeting})
-        return greeting
-
-    async def handle_user_turn(self, text: str) -> str:
+    async def handle_user_turn_stream(self, text: str) -> AsyncGenerator[str, None]:
         self.messages.append({"role": "user", "content": text})
 
         for _ in range(5):
-            message = await self.llm.chat_with_tools(self.messages, self._tools_schema)
-            if getattr(message, "tool_calls", None):
-                self.messages.append(message.model_dump(exclude_none=True))
-                for tool_call in message.tool_calls:
-                    tool_name = tool_call.function.name
+            stream = self.llm.chat_stream_with_tools(self.messages, self._tools_schema)
+            is_tool = False
+            full_text = ""
+            tool_calls: list[dict[str, Any]] = []
+
+            async for chunk in stream:
+                if isinstance(chunk, dict):
+                    # It's a tool call!
+                    is_tool = True
+                    tool_calls.append(chunk)
+                elif isinstance(chunk, str):
+                    if not is_tool:
+                        full_text += chunk
+                        yield chunk # Yield tokens directly
+
+            if is_tool:
+                # We need to append the assistant's tool calls to self.messages
+                # then execute them and append the results.
+                self.messages.append({
+                    "role": "assistant",
+                    "tool_calls": tool_calls,
+                })
+                for tool_call in tool_calls:
+                    tool_name = tool_call["function"]["name"]
                     try:
-                        arguments = json.loads(tool_call.function.arguments or "{}")
+                        arguments = json.loads(tool_call["function"]["arguments"] or "{}")
                     except Exception:
                         arguments = {}
 
@@ -211,32 +121,21 @@ class SupportCallOrchestrator:
 
                     self.messages.append({
                         "role": "tool",
-                        "tool_call_id": tool_call.id,
+                        "tool_call_id": tool_call["id"],
                         "content": serial_result,
                     })
             else:
-                content = (message.content or "").strip()
-                self.messages.append({"role": "assistant", "content": content})
-                return content
+                self.messages.append({"role": "assistant", "content": full_text})
+                return
 
-        fallback = "I apologize for the delay. Could you please confirm what issue you are experiencing with your device?"
+        fallback = "I apologize for the delay. Could you please repeat that?"
         self.messages.append({"role": "assistant", "content": fallback})
-        return fallback
+        yield fallback
 
     def _update_context_from_result(self, tool_name: str, arguments: dict[str, Any], result: Any) -> None:
-        if tool_name in ("identify_customer_by_phone", "identify_customer_by_name") and isinstance(result, Customer):
-            self.context.customer = result
-            if tool_name == "identify_customer_by_phone":
-                self.context.phone_number = arguments.get("phone_number")
-            self.context.state = CallState.CONFIRM_CUSTOMER
-        elif tool_name == "get_customer_history" and isinstance(result, list):
-            self.context.history = result
-        elif tool_name in ("pending_task_by_person", "fetch_issues_by_person") and isinstance(result, list):
-            self.context.all_tickets = result
-            self.context.open_tickets = [t for t in result if getattr(t, "status", "") in ("Open", "In Progress")]
-        elif tool_name == "create_issue" and isinstance(result, Ticket):
-            self.context.created_ticket = result
-            self.context.state = CallState.CLOSE
+        if tool_name == "log_call_outcome":
+            self.context.call_outcome = arguments.get("outcome")
+            self.context.state = CallState.END
 
     def _serialize_result(self, result: Any) -> str:
         if dataclasses.is_dataclass(result) and not isinstance(result, type):
@@ -253,3 +152,35 @@ class SupportCallOrchestrator:
             return json.dumps(obj, default=str, ensure_ascii=False)
         except Exception:
             return str(obj)
+
+
+class InboundSalesOrchestrator(BaseSalesOrchestrator):
+    def __init__(self, tools: ToolBroker) -> None:
+        super().__init__(tools)
+        self.context.mode = "inbound"
+        self.messages = [{"role": "system", "content": load_inbound_prompt()}]
+
+    async def start(self) -> str:
+        self.context.state = CallState.GREETING
+        greeting = "Hello! Thank you for calling Agent IQ. May I know your name and what brought you to call us today?"
+        self.messages.append({"role": "assistant", "content": greeting})
+        return greeting
+
+
+class OutboundSalesOrchestrator(BaseSalesOrchestrator):
+    def __init__(self, tools: ToolBroker, lead: LeadProfile) -> None:
+        super().__init__(tools)
+        self.context.mode = "outbound"
+        self.context.lead = lead
+        
+        lead_info = f"Name: {lead.name}\nRole: {lead.role}\nCompany Size: {lead.company_size}\nIndustry: {lead.industry}"
+        self.messages = [{"role": "system", "content": load_outbound_prompt(lead_info)}]
+
+    async def start(self) -> str:
+        self.context.state = CallState.GREETING
+        if not self.context.lead:
+            return "Hello, this is Aneer from Prismberry. Got a quick 30 seconds?"
+            
+        greeting = f"Hey {self.context.lead.name}! It's Aneer from Prismberry, got a quick 30 seconds for me?"
+        self.messages.append({"role": "assistant", "content": greeting})
+        return greeting

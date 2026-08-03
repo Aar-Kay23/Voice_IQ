@@ -60,19 +60,29 @@ class SarvamSaarasStt:
 class OpenAiTurnLlm:
     settings: Settings
     _client: AsyncOpenAI | None = field(default=None, init=False, repr=False)
+    _model: str = field(default="", init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.settings.openai_api_key:
+        # Groq is prioritized: ~2× faster TTFT for short conversational turns
+        if self.settings.groq_api_key:
+            self._client = AsyncOpenAI(
+                api_key=self.settings.groq_api_key,
+                base_url="https://api.groq.com/openai/v1",
+                timeout=12.0
+            )
+            self._model = self.settings.groq_model
+        elif self.settings.openai_api_key:
             self._client = AsyncOpenAI(api_key=self.settings.openai_api_key, timeout=12.0)
+            self._model = self.settings.openai_model
 
     async def complete(self, system_prompt: str, messages: list[dict[str, str]]) -> str:
-        if not self.settings.openai_api_key or self._client is None:
-            raise RuntimeError("OPENAI_API_KEY is not configured")
+        if self._client is None:
+            raise RuntimeError("Neither GROQ_API_KEY nor OPENAI_API_KEY is configured")
         full_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         full_messages.extend(messages)
         response = await asyncio.wait_for(
             self._client.chat.completions.create(
-                model=self.settings.openai_model,
+                model=self._model,
                 messages=full_messages,
                 temperature=0.3,
             ),
@@ -81,10 +91,10 @@ class OpenAiTurnLlm:
         return response.choices[0].message.content or ""
 
     async def chat_with_tools(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> Any:
-        if not self.settings.openai_api_key or self._client is None:
-            raise RuntimeError("OPENAI_API_KEY is not configured")
+        if self._client is None:
+            raise RuntimeError("Neither GROQ_API_KEY nor OPENAI_API_KEY is configured")
         kwargs: dict[str, Any] = {
-            "model": self.settings.openai_model,
+            "model": self._model,
             "messages": messages,
             "temperature": 0.3,
         }
@@ -97,6 +107,47 @@ class OpenAiTurnLlm:
         )
         return response.choices[0].message
 
+    from typing import AsyncGenerator
+
+    async def chat_stream_with_tools(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> AsyncGenerator[str | dict[str, Any], None]:
+        if self._client is None:
+            raise RuntimeError("Neither GROQ_API_KEY nor OPENAI_API_KEY is configured")
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,
+            "temperature": 0.3,
+            "stream": True,
+        }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+        
+        response = await self._client.chat.completions.create(**kwargs)
+        tool_call_buffer: dict[str, Any] | None = None
+
+        async for chunk in response:
+            delta = chunk.choices[0].delta if chunk.choices else None
+            if not delta:
+                continue
+
+            if delta.tool_calls:
+                tc = delta.tool_calls[0]
+                if tc.id:
+                    if tool_call_buffer:
+                        yield tool_call_buffer
+                    tool_call_buffer = {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.function.name, "arguments": tc.function.arguments or ""}
+                    }
+                elif tool_call_buffer:
+                    tool_call_buffer["function"]["arguments"] += tc.function.arguments or ""
+            elif delta.content:
+                yield delta.content
+                
+        if tool_call_buffer:
+            yield tool_call_buffer
+
 
 
 @dataclass
@@ -104,7 +155,7 @@ class SmallestAiTts:
     settings: Settings
     _client: httpx.AsyncClient | None = field(default=None, init=False, repr=False)
     _cache: dict[str, bytes] = field(default_factory=dict, init=False, repr=False)
-    _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False)
+    _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(5), init=False, repr=False)
 
     async def __aenter__(self) -> SmallestAiTts:
         await self.connect()
@@ -153,7 +204,7 @@ class SmallestAiTts:
                             "voice_id": voice_id,
                             "model": json_model,
                             "output_format": "wav",
-                            "speed": 1.2,
+                            "speed": 1.0,
                             "sample_rate": 24000,
                         },
                     )
