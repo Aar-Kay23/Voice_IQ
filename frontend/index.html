@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VoiceIQ — Live Sales Agent</title>
+    <meta name="description" content="VoiceIQ real-time AI sales agent with live voice interaction">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header class="app-header">
+            <div class="logo-section">
+                <div class="logo-icon">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                        <path d="M12 2L2 7V17L12 22L22 17V7L12 2Z" stroke="url(#logoGrad)" stroke-width="2" stroke-linejoin="round"/>
+                        <circle cx="12" cy="12" r="3" fill="url(#logoGrad)"/>
+                        <defs><linearGradient id="logoGrad" x1="2" y1="2" x2="22" y2="22"><stop stop-color="#a855f7"/><stop offset="1" stop-color="#6366f1"/></linearGradient></defs>
+                    </svg>
+                </div>
+                <div>
+                    <h1 class="logo-text">VoiceIQ</h1>
+                    <p class="logo-sub">Live Sales Agent</p>
+                </div>
+            </div>
+            <div class="header-right">
+                <span class="badge" id="connectionBadge">Offline</span>
+                <span class="timer" id="callTimer">00:00</span>
+            </div>
+        </header>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <!-- Left: Controls -->
+            <section class="controls-panel">
+                <!-- Voice Selector -->
+                <div class="panel-card">
+                    <h3 class="panel-title">Agent Voice</h3>
+                    <select id="voiceSelect" class="voice-select">
+                        <option>Loading voices...</option>
+                    </select>
+                </div>
+
+                <!-- Call Button -->
+                <div class="call-section">
+                    <button id="startBtn" class="call-btn call-btn-start">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                            <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/>
+                        </svg>
+                        Start Call
+                    </button>
+                    <button id="stopBtn" class="call-btn call-btn-stop" disabled>
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                            <rect x="6" y="6" width="12" height="12" rx="2"/>
+                        </svg>
+                        End Call
+                    </button>
+                </div>
+
+                <!-- Status -->
+                <div class="status-card" id="statusCard">
+                    <div class="status-dot" id="statusDot"></div>
+                    <span class="status-label" id="statusText">Ready</span>
+                </div>
+
+                <!-- Waveform -->
+                <div class="waveform-card">
+                    <canvas id="waveformCanvas" width="320" height="80"></canvas>
+                </div>
+            </section>
+
+            <!-- Right: Transcript -->
+            <section class="transcript-panel">
+                <h3 class="panel-title">Live Transcript</h3>
+                <div id="transcriptBox" class="transcript-box">
+                    <p class="transcript-placeholder">Conversation will appear here once the call starts...</p>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>

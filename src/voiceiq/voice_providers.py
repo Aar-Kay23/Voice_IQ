@@ -122,31 +122,34 @@ class OpenAiTurnLlm:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
         
-        response = await self._client.chat.completions.create(**kwargs)
-        tool_call_buffer: dict[str, Any] | None = None
+        try:
+            response = await self._client.chat.completions.create(**kwargs)
+            tool_call_buffer: dict[str, Any] | None = None
 
-        async for chunk in response:
-            delta = chunk.choices[0].delta if chunk.choices else None
-            if not delta:
-                continue
+            async for chunk in response:
+                delta = chunk.choices[0].delta if chunk.choices else None
+                if not delta:
+                    continue
 
-            if delta.tool_calls:
-                tc = delta.tool_calls[0]
-                if tc.id:
-                    if tool_call_buffer:
-                        yield tool_call_buffer
-                    tool_call_buffer = {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {"name": tc.function.name, "arguments": tc.function.arguments or ""}
-                    }
-                elif tool_call_buffer:
-                    tool_call_buffer["function"]["arguments"] += tc.function.arguments or ""
-            elif delta.content:
-                yield delta.content
-                
-        if tool_call_buffer:
-            yield tool_call_buffer
+                if delta.tool_calls:
+                    tc = delta.tool_calls[0]
+                    if tc.id:
+                        if tool_call_buffer:
+                            yield tool_call_buffer
+                        tool_call_buffer = {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.function.name, "arguments": tc.function.arguments or ""}
+                        }
+                    elif tool_call_buffer:
+                        tool_call_buffer["function"]["arguments"] += tc.function.arguments or ""
+                elif delta.content:
+                    yield delta.content
+                    
+            if tool_call_buffer:
+                yield tool_call_buffer
+        except Exception as e:
+            print(f"\n[LLM API ERROR] Stream interrupted: {e}")
 
 
 
@@ -220,3 +223,76 @@ class SmallestAiTts:
                     if attempt < 2:
                         await asyncio.sleep(0.15 * (2 ** attempt))
             raise last_err or RuntimeError("Failed to synthesize audio from Smallest AI")
+
+
+@dataclass
+class SmallestAiStreamingTts:
+    """WebSocket-based streaming TTS for sub-100ms TTFA.
+    
+    Uses wss://api.smallest.ai/waves/v1/tts/live to stream raw PCM
+    audio chunks in real-time as they are generated.
+    """
+    settings: Settings
+    _ws: Any = field(default=None, init=False, repr=False)
+    _voice_id: str = field(default="kaustubh", init=False, repr=False)
+
+    async def connect(self, voice_id: str | None = None) -> None:
+        """Open a new WS connection. Smallest AI Waves WS expects 1 synthesis per connection."""
+        self._voice_id = (voice_id or self.settings.smallest_tts_voice or "kaustubh").lower().strip()
+        if self._voice_id in ("thunder", "aravind"):
+            self._voice_id = "kaustubh"
+        
+        await self.close()
+        
+        import websockets
+        url = "wss://api.smallest.ai/waves/v1/tts/live?timeout=120"
+        headers = {"Authorization": f"Bearer {self.settings.smallest_api_key}"}
+        self._ws = await websockets.connect(url, additional_headers=headers)
+
+    async def close(self) -> None:
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+
+    async def __aenter__(self) -> SmallestAiStreamingTts:
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.close()
+
+    from typing import AsyncGenerator
+
+    async def stream_speech(self, text: str) -> AsyncGenerator[bytes, None]:
+        """Send text to Smallest AI WS and yield raw PCM audio chunks."""
+        import json as _json
+        await self.connect()
+        
+        tts_model = getattr(self.settings, "smallest_tts_model", "lightning-v3.1") or "lightning-v3.1"
+        
+        payload = {
+            "text": text,
+            "voice_id": self._voice_id,
+            "model": tts_model.replace("-", "_"),
+            "sample_rate": 24000,
+            "speed": 1.0,
+        }
+        try:
+            await self._ws.send(_json.dumps(payload))
+            
+            # Receive audio chunks until we get a text control message
+            # indicating the synthesis is complete
+            async for message in self._ws:
+                if isinstance(message, bytes):
+                    yield message
+                else:
+                    # Control/status message (JSON) — synthesis done for this text
+                    break
+        except Exception as e:
+            raise RuntimeError(f"Smallest AI streaming TTS error: {e}")
+        finally:
+            await self.close()
+
+

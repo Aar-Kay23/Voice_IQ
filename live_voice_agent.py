@@ -120,95 +120,94 @@ async def next_customer_turn(text_queue: list[str]) -> str:
         print(f"\n[CUSTOMER TEXT] {user_text}")
         return user_text
 
-    import io
-    import wave
-    import warnings
+    import websockets
+    import json
     import sounddevice as sd
-    from voiceiq.voice_providers import SarvamSaarasStt
-
-    settings = get_settings()
-    if not settings.sarvam_api_key:
-        raise RuntimeError("SARVAM_API_KEY is missing from .env")
-
     import numpy as np
 
-    print("\n[MIC] Listening... (speak now, will auto-stop on silence)")
+    settings = get_settings()
+    if not settings.deepgram_api_key or settings.deepgram_api_key == "YOUR_DEEPGRAM_KEY_HERE":
+        raise RuntimeError("DEEPGRAM_API_KEY is missing from .env")
+
+    url = "wss://api.deepgram.com/v1/listen?model=nova-2&encoding=linear16&sample_rate=16000&endpointing=1000&interim_results=true"
+    headers = {"Authorization": f"Token {settings.deepgram_api_key}"}
 
     final_transcript = ""
-    raw_audio = bytearray()
-    
-    # Pre-roll buffer to keep a little bit of audio before VAD triggers
-    from collections import deque
-    pre_roll = deque(maxlen=10) # 300ms pre-roll
+    stop_event = asyncio.Event()
+    import time
+    last_speech_time = time.time()
+    has_spoken = False
 
-    # --- PHASE 1: Collect Mic Audio locally ---
-    stream = sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=480)
-    stream.start()
+    async def sender(ws):
+        nonlocal last_speech_time, has_spoken
+        stream = sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=480)
+        stream.start()
+        
+        print(f"\r\033[K[MIC] Listening... (Speak now, auto-stops on silence)", flush=True)
+        
+        try:
+            while not stop_event.is_set():
+                chunk, _ = await asyncio.to_thread(stream.read, 480)
+                await ws.send(chunk.tobytes())
+                
+                current_time = time.time()
+                if has_spoken:
+                    if current_time - last_speech_time > 1.8:
+                        print("\n[VAD] Silence detected — finishing listening...", flush=True)
+                        stop_event.set()
+                        break
+                else:
+                    if current_time - last_speech_time > 8.0:
+                        print("\n[VAD] No speech detected — timing out...", flush=True)
+                        stop_event.set()
+                        break
+        finally:
+            stream.stop()
+            stream.close()
+            try:
+                await ws.send(json.dumps({"type": "CloseStream"}))
+            except Exception:
+                pass
 
-    is_speaking = False
-    silent_frames = 0
-    speech_frames = 0
-    MAX_SILENT_FRAMES = 25  # 750ms cutoff
-    RMS_THRESHOLD = 50      # Lowered threshold significantly
+    async def receiver(ws):
+        nonlocal final_transcript, last_speech_time, has_spoken
+        try:
+            while not stop_event.is_set():
+                msg = await ws.recv()
+                data = json.loads(msg)
+                if data.get("type") == "Results":
+                    is_final = data.get("is_final", False)
+                    alts = data.get("channel", {}).get("alternatives", [])
+                    if alts:
+                        sentence = alts[0].get("transcript", "")
+                        if sentence:
+                            has_spoken = True
+                            last_speech_time = time.time()
+                            print(f"\r\033[K[INTERIM] {sentence}", end="", flush=True)
+                        if is_final and sentence:
+                            final_transcript += sentence + " "
+                    if data.get("speech_final"):
+                        stop_event.set()
+                        break
+                elif data.get("type") in ("UtteranceEnd", "CloseStream"):
+                    break
+        except (asyncio.CancelledError, websockets.exceptions.ConnectionClosed):
+            pass
 
     try:
-        while True:
-            chunk, _ = await asyncio.to_thread(stream.read, 480)
-            chunk_bytes = chunk.tobytes()
-
-            # Calculate RMS energy of the audio chunk
-            chunk_arr = np.frombuffer(chunk_bytes, dtype=np.int16)
-            rms = np.sqrt(np.mean(chunk_arr.astype(np.float32)**2))
+        async with websockets.connect(url, additional_headers=headers) as ws:
+            sender_task = asyncio.create_task(sender(ws))
+            receiver_task = asyncio.create_task(receiver(ws))
             
-            # Print a tiny live volume meter for debugging
-            meter = "|" * min(int(rms / 20), 20)
-            status = "SPEAKING" if is_speaking else "silence"
-            print(f"\r\033[K[MIC] {status:<8} RMS: {rms:4.0f} {meter}", end="", flush=True)
-
-            speech = rms > RMS_THRESHOLD
-
-            if speech:
-                speech_frames += 1
-                if speech_frames > 2:  # Just 60ms of volume to trigger
-                    is_speaking = True
-                silent_frames = 0
-            elif is_speaking:
-                silent_frames += 1
-            else:
-                speech_frames = 0
-
-            if is_speaking:
-                raw_audio.extend(chunk_bytes)
-            else:
-                pre_roll.append(chunk_bytes)
-
-            # Once we've heard solid speech and 750ms of silence → stop recording
-            if is_speaking and silent_frames >= MAX_SILENT_FRAMES:
-                print("\r\033[K[VAD] Silence detected — processing audio...", end="", flush=True)
-                break
-    finally:
-        stream.stop()
-        stream.close()
-
-    # --- PHASE 2: Convert to WAV and send to Sarvam ---
-    try:
-        full_audio = bytearray()
-        for b in pre_roll:
-            full_audio.extend(b)
-        full_audio.extend(raw_audio)
-
-        wav_io = io.BytesIO()
-        with wave.open(wav_io, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(16000)
-            wf.writeframes(bytes(full_audio))
-
-        async with SarvamSaarasStt(settings) as sarvam:
-            final_transcript = await sarvam.transcribe_file(wav_io.getvalue())
+            await sender_task # wait for silence
             
-        print(f"\r\033[K[CUSTOMER] {final_transcript}", flush=True)
-
+            try:
+                async with asyncio.timeout(2.0):
+                    await receiver_task # Wait for final Deepgram flush
+            except asyncio.TimeoutError:
+                pass
+            
+            stop_event.set()
     except Exception as e:
         print(f"\n[STT ERROR] {e}")
 
@@ -285,6 +284,7 @@ async def run_live_call(mode: str = "inbound", use_mock: bool = False, text_turn
 
 
 def main() -> None:
+    import argparse
     parser = argparse.ArgumentParser(description="VoiceIQ Live Sales Voice Agent")
     parser.add_argument(
         "--mode",
@@ -304,8 +304,8 @@ def main() -> None:
         help="Simulate one customer turn. Pass multiple --text values for a full test call.",
     )
     args = parser.parse_args()
-    asyncio.run(run_live_call(mode=args.mode, use_mock=args.mock, text_turns=args.text))
 
+    asyncio.run(run_live_call(mode=args.mode, use_mock=args.mock, text_turns=args.text))
 
 if __name__ == "__main__":
     main()

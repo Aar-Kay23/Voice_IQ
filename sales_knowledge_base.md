@@ -62,3 +62,22 @@ The platform connects to multiple LLM providers seamlessly via LiteLLM, executes
 - **No Visual Workflow Builder:** Agent behaviors and multi-step plans must currently be configured via code. There is no drag-and-drop UI for business users to build agents yet.
 - **Multi-Agent Collaboration Pending:** While the runtime supports multi-step tool use, advanced multi-agent patterns (e.g., a "Supervisor" agent delegating to "Worker" agents) are on the roadmap but not fully scaffolded.
 - **Long-term Memory:** The system tracks persistent run state (`agent_runs`), but cross-session, long-term conceptual memory (remembering user preferences across months) is not natively built into the current v2 schemas.
+
+## 9. EXAMPLE USE CASES [PLACEHOLDER]
+When speaking to prospects, weave these real-world examples into the conversation to make the abstract capabilities of Agent IQ feel concrete and valuable.
+
+### Use Case 1: ERP Automation via SAP MCP Integration
+- **The Problem:** A manufacturing company's sales team spends 15 hours a week manually logging into SAP to check inventory levels and create purchase orders based on email requests.
+- **The Agent IQ Solution:** Using the MCP Action Flow, we connect Agent IQ directly to the SAP MCP server. A sales rep simply asks the agent, "Check inventory for part #4829 and generate a PO for 500 units." Agent IQ autonomously executes the multi-step plan: fetching inventory via the SAP tool, validating stock rules, and executing the PO creation tool—all securely within guardrails.
+
+### Use Case 2: Autonomous Database Querying (Text-to-SQL)
+- **The Problem:** Product managers constantly interrupt data engineers for simple SQL queries like "How many active users signed up last month from Europe?"
+- **The Agent IQ Solution:** Agent IQ is granted scoped read-only access to a data warehouse (e.g., Snowflake or PostgreSQL) via an MCP connector. When asked a natural language question, the agent's LangGraph runtime formulates the exact SQL query, executes it, fetches the rows, and uses the structured block-response to render a beautiful data table and download an Excel artifact for the PM—zero data engineering time required.
+
+### Use Case 3: Enterprise Legal Document Review (Advanced RAG + Celery)
+- **The Problem:** A law firm needs to cross-reference a massive 500-page M&A contract against three years of past agreements, but typical chatbots crash on large PDFs or hallucinate legal clauses.
+- **The Agent IQ Solution:** The massive PDF is uploaded and asynchronously processed in the background by Celery so the app never freezes. When the lawyer asks, "Does this contract contain a non-compete clause for executives?", the RAG service uses hybrid search (vector + keyword) to scan all documents. It returns a definitive answer alongside an exact citation (e.g., "M&A_Contract_v3.pdf, Page 47"), giving the lawyer 100% confidence without hallucinations.
+
+### Use Case 4: Customer Support Triage with PII Guardrails
+- **The Problem:** A fintech company wants an AI to summarize inbound customer support emails, but the emails contain highly sensitive credit card numbers and Social Security numbers.
+- **The Agent IQ Solution:** Agent IQ is deployed with the Presidio PII guardrail enabled. Before the customer's email is ever sent to the LLM (like OpenAI or Claude), the guardrail intercepts and redacts the sensitive data (replacing it with `[CREDIT_CARD]`). The agent safely summarizes the issue, categorizes it, and routes it to the correct human department without ever leaking sensitive financial data to the cloud provider.
