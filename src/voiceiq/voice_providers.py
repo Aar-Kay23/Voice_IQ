@@ -115,7 +115,7 @@ class OpenAiTurnLlm:
         kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
-            "temperature": 0.3,
+            "temperature": 0.55,
             "stream": True,
         }
         if tools:

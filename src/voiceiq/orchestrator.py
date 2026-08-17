@@ -179,8 +179,16 @@ class OutboundSalesOrchestrator(BaseSalesOrchestrator):
     async def start(self) -> str:
         self.context.state = CallState.GREETING
         if not self.context.lead:
-            return "Hello, this is Aneer from Prismberry. Got a quick 30 seconds?"
-            
-        greeting = f"Hey {self.context.lead.name}! It's Aneer from Prismberry, got a quick 30 seconds for me?"
+            greeting = "Hey! This is Raj from Prismberry. We built Agent IQ, an enterprise AI agent platform, and I think it could be genuinely useful for your team. Got 30 seconds?"
+            self.messages.append({"role": "assistant", "content": greeting})
+            return greeting
+
+        name = self.context.lead.name
+        greeting = (
+            f"Hey {name}! This is Raj calling from Prismberry. "
+            f"We just shipped Agent IQ, our enterprise AI agent platform that takes teams from AI pilot to full production — "
+            f"LangGraph runtime, native MCP tool integrations, cost controls, the works. "
+            f"I think it could be pretty relevant for what you're building. Have I caught you at an okay time for 30 seconds?"
+        )
         self.messages.append({"role": "assistant", "content": greeting})
         return greeting

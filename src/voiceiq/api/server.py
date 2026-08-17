@@ -124,16 +124,27 @@ def extract_ready_chunk(buffer: str) -> tuple[str | None, str]:
 
     return None, buffer
 
+# Tool names that must never be spoken aloud
+_TOOL_NAME_PATTERN = re.compile(
+    r'\b(log_lead|log_open_question|log_call_outcome|identify_customer_by_phone|create_issue|'  
+    r'get_priority|set_priority|post_comment|pending_task_by_person|fetch_issues_by_person)\b',
+    re.IGNORECASE,
+)
+
 def clean_text_for_tts(text: str) -> str:
     """Remove markdown and special characters that confuse the TTS engine."""
     # Remove bold/italic asterisks and underscores
     text = re.sub(r'[*_]+', '', text)
     # Remove markdown headers
     text = re.sub(r'#+\s*', '', text)
-    # Remove brackets and JSON curly braces
-    text = re.sub(r'[\[\]<>{}]', '', text)
+    # Remove brackets, angle-brackets, and JSON curly braces
+    text = re.sub(r'[\[\]\<\>\{\}]', '', text)
     # Strip the literal END CALL marker so it isn't spoken
     text = text.replace('END CALL', '')
+    # Strip any leaked tool/function names (e.g. "I'll call log_call_outcome...")
+    text = _TOOL_NAME_PATTERN.sub('', text)
+    # Strip snake_case function-call patterns: word(... or word_word(
+    text = re.sub(r'\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\s*\(', '', text)
     # Remove standalone dashes, keep hyphenated words
     text = re.sub(r'\s+-\s+', ' ', text)
     # Clean up multiple spaces
@@ -242,9 +253,8 @@ async def _listen_turn(websocket: WebSocket, settings) -> str | None:
         "?model=nova-2"
         "&encoding=linear16"
         "&sample_rate=16000"
-        "&endpointing=800"
+        "&endpointing=500"          # faster than original 800ms — saves ~300ms per turn
         "&interim_results=true"
-        "&utterance_end_ms=1200"
         "&vad_events=true"
     )
     dg_headers = {"Authorization": f"Token {settings.deepgram_api_key}"}
@@ -327,9 +337,9 @@ async def _listen_turn(websocket: WebSocket, settings) -> str | None:
                     elapsed = now - listen_start
 
                     if last_speech_time > 0:
-                        # User has spoken — if 1.8s of silence since last speech, done
+                        # User has spoken — if 1.4s of silence since last speech, done
                         silence = now - last_speech_time
-                        if silence > 1.8 and final_transcript.strip():
+                        if silence > 1.4 and final_transcript.strip():
                             logger.info(f"[VAD] Silence timeout ({silence:.1f}s)")
                             stop.set()
                             return
@@ -386,6 +396,9 @@ async def _agent_respond(
     full_response = ""
     sentences_spoken = 0
 
+    # Pre-compile JSON-fragment remover used in the hot path
+    _json_fragment_re = re.compile(r'\{[^}]*\}|\{[^{}]*$|"\w+":\s*"[^"]*"', re.DOTALL)
+
     try:
         async for chunk in agent.handle_user_turn_stream(user_text):
             if not isinstance(chunk, str):
@@ -393,12 +406,15 @@ async def _agent_respond(
             token_buffer += chunk
             full_response += chunk
 
-            # Pre-sanitize buffer to nuke complete or partial JSON fragments before chunk extraction
-            sanitized_buffer = re.sub(r'\{[^}]*\}', '', token_buffer, flags=re.DOTALL)
-            sanitized_buffer = re.sub(r'\{[^{}]*$', '', sanitized_buffer)  # Remove unclosed trailing JSON
-            sanitized_buffer = re.sub(r'"\w+":\s*"[^"]*"', '', sanitized_buffer) # Remove orphaned "key": "val"
+            # Only attempt chunk extraction once a punctuation boundary exists
+            # (avoids running regex on every single token)
+            if not re.search(r'[.!?,;:—]\s', token_buffer):
+                continue
 
-            # Extract ready clause/sentence from token buffer as soon as it arrives
+            # Strip JSON fragments from the accumulated buffer once per boundary
+            sanitized_buffer = _json_fragment_re.sub('', token_buffer)
+
+            # Extract ready clause/sentence from sanitized buffer
             while True:
                 ready_chunk, remaining = extract_ready_chunk(sanitized_buffer)
                 if not ready_chunk:
@@ -430,7 +446,14 @@ async def _agent_respond(
     logger.info(f"[AGENT] {sentences_spoken} sentences spoken, {len(full_response)} chars")
     await websocket.send_json({"type": "audio_end"})
     
-    return "[END CALL]" in full_response
+    should_end = "[END CALL]" in full_response
+    if should_end:
+        # Wait for the browser to finish playing the goodbye audio before
+        # sending end_call. A goodbye line is typically 3-5s of audio;
+        # 2.5s is safe margin on top of playback starting immediately.
+        await asyncio.sleep(2.5)
+    
+    return should_end
 
 
 async def _synthesize_and_send(
