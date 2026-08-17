@@ -18,7 +18,7 @@ except Exception as e:
 
 
 class VoiceClient:
-    def __init__(self, server_url="ws://127.0.0.1:8000/ws/chat?mode=outbound"):
+    def __init__(self, server_url="ws://127.0.0.1:8081/ws/chat?mode=outbound"):
         self.server_url = server_url
         self.ws = None
         
@@ -27,7 +27,7 @@ class VoiceClient:
         self.is_agent_speaking = False
         
         # We need a long-running output stream to play incoming audio chunks seamlessly
-        self.output_stream = sd.OutputStream(samplerate=24000, channels=1, dtype='int16')
+        self.output_stream = sd.OutputStream(samplerate=24000, channels=1, dtype='float32')
         
     async def play_audio_worker(self):
         self.output_stream.start()

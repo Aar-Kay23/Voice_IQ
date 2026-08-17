@@ -129,9 +129,13 @@ class KyutaiTtsProvider:
             audio_tensor = self._tts.generate_audio(model_state, text)
             import io
             import scipy.io.wavfile as wavfile
+            import numpy as np
             audio_np = audio_tensor.cpu().numpy()
             if audio_np.ndim > 1:
                 audio_np = audio_np.squeeze()
+            # Convert to Int16 PCM
+            audio_np = (audio_np * 32767).astype(np.int16)
+            
             byte_io = io.BytesIO()
             wavfile.write(byte_io, getattr(self._tts, 'sample_rate', 24000), audio_np)
             return byte_io.getvalue()

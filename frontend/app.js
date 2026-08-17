@@ -262,7 +262,7 @@ async function startCall() {
     isPlaying = false;
     endCallPending = false;
 
-    ws = new WebSocket('ws://localhost:8000/ws/call');
+    ws = new WebSocket(`ws://${window.location.host}/ws/chat?mode=outbound`);
     ws.binaryType = 'arraybuffer';
 
     ws.onopen = async () => {

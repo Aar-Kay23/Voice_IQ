@@ -27,7 +27,15 @@ async def lifespan(app: FastAPI):
         print("[SERVER] Loading Kyutai TTS & STT models into GPU memory...")
         app.state.tts = await app.state.stack.enter_async_context(KyutaiTtsProvider(settings))
         app.state.stt = await app.state.stack.enter_async_context(KyutaiSttProvider(settings))
-        app.state.settings = settings
+        print("[SERVER] Loading Silero VAD into GPU memory...")
+        try:
+            import torch
+            vad_model, utils = torch.hub.load(repo_or_dir='snakers4/silero-vad', model='silero_vad', force_reload=False)
+            app.state.vad_model = vad_model
+        except Exception as e:
+            print(f"Warning: silero-vad could not be loaded: {e}")
+            app.state.vad_model = None
+            
         print("[SERVER] Models loaded successfully! Ready for WebSocket connections.")
         yield
     finally:
@@ -50,6 +58,8 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
     tts: KyutaiTtsProvider = websocket.app.state.tts
     stt: KyutaiSttProvider = websocket.app.state.stt
     
+    vad_model = websocket.app.state.vad_model
+    
     print(f"\n[CLIENT CONNECTED] Mode: {mode}")
 
     # For barge-in, we use an asyncio.Event per connection
@@ -59,6 +69,20 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
     incoming_audio_queue = asyncio.Queue()
 
     async def receive_loop():
+        import numpy as np
+        import torch
+        import io
+        import scipy.io.wavfile as wavfile
+        
+        audio_buffer = []
+        has_spoken = False
+        silence_frames = 0
+        sample_rate = 16000
+        chunk_size = 512 # frames
+        max_silence_frames = int((sample_rate / chunk_size) * 1.5)
+        
+        byte_buffer = bytearray()
+        
         try:
             while True:
                 message = await websocket.receive()
@@ -68,8 +92,43 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
                         print("\n[BARGE-IN RECEIVED]", flush=True)
                         barge_in_event.set()
                 elif "bytes" in message:
-                    # Received a WAV chunk of user speech
-                    await incoming_audio_queue.put(message["bytes"])
+                    byte_buffer.extend(message["bytes"])
+                    
+                    # Process in 512-frame (1024 byte) chunks for VAD
+                    while len(byte_buffer) >= chunk_size * 2:
+                        chunk_bytes = byte_buffer[:chunk_size * 2]
+                        byte_buffer = byte_buffer[chunk_size * 2:]
+                        
+                        chunk_np = np.frombuffer(chunk_bytes, dtype=np.int16).astype(np.float32) / 32767.0
+                        audio_buffer.append(chunk_np)
+                        
+                        if vad_model is not None:
+                            tensor_chunk = torch.from_numpy(chunk_np)
+                            speech_prob = vad_model(tensor_chunk, sample_rate).item()
+                            
+                            if speech_prob > 0.5:
+                                if not has_spoken:
+                                    print("\r\033[K[VAD] Speech detected! (Barge-in)", flush=True)
+                                    barge_in_event.set()
+                                has_spoken = True
+                                silence_frames = 0
+                            else:
+                                if has_spoken:
+                                    silence_frames += 1
+                                    
+                            if has_spoken and silence_frames > max_silence_frames:
+                                print("\n[VAD] Silence detected — transcribing...", flush=True)
+                                full_audio_np = np.concatenate(audio_buffer, axis=0)
+                                full_audio_np = (full_audio_np * 32767).astype(np.int16)
+                                
+                                byte_io = io.BytesIO()
+                                wavfile.write(byte_io, sample_rate, full_audio_np)
+                                
+                                await incoming_audio_queue.put(byte_io.getvalue())
+                                
+                                audio_buffer = []
+                                has_spoken = False
+                                silence_frames = 0
         except WebSocketDisconnect:
             print("\n[CLIENT DISCONNECTED]")
             await incoming_audio_queue.put(None)
@@ -97,18 +156,20 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
                 item = await audio_queue.get()
                 if item is None:
                     break
-                tts_task, text_chunk = item
+                tts_task, chunk_text = item
                 try:
                     if barge_in_event.is_set():
                         break
-                    audio_bytes = await asyncio.wait_for(tts_task, timeout=20.0)
+                    audio_chunk = await asyncio.wait_for(tts_task, timeout=20.0)
+                    
                     if barge_in_event.is_set():
                         break
                     
-                    # Send bytes to client (WAV data directly from our updated provider)
-                    await websocket.send_bytes(audio_bytes)
-                except asyncio.CancelledError:
-                    break
+                    try:
+                        await websocket.send_json({"type": "agent_text", "text": chunk_text})
+                        await websocket.send_bytes(audio_chunk)
+                    except Exception:
+                        break
                 except Exception as exc:
                     print(f"\n[TTS ERROR] {exc}")
                 finally:
@@ -189,6 +250,11 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
                     continue
                 
                 print(f"[CUSTOMER] {user_text}")
+                try:
+                    await websocket.send_json({"type": "customer_text", "text": user_text})
+                except Exception:
+                    pass
+                    
                 if user_text.lower() in {"exit", "quit", "bye", "hang up", "thank you bye"}:
                     await speak_and_stream("Thank you for calling, have a good day.")
                     break
@@ -200,6 +266,9 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
         recv_task.cancel()
         print("\n[CALL ENDED]")
 
+
+from fastapi.staticfiles import StaticFiles
+app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")
 
 if __name__ == "__main__":
     import uvicorn
