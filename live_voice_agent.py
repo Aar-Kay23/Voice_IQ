@@ -6,12 +6,14 @@ import io
 import re
 import subprocess
 import sys
+import time
 from contextlib import AsyncExitStack
 
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
 from pathlib import Path
+import torch
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 from voiceiq.config import get_settings
@@ -19,8 +21,7 @@ from voiceiq.filler import FillerAudioController
 from voiceiq.models import LeadProfile
 from voiceiq.orchestrator import InboundSalesOrchestrator, OutboundSalesOrchestrator
 from voiceiq.tool_clients import MockSalesTools, ToolBroker
-from voiceiq.voice_providers import SmallestAiTts
-
+from voiceiq.voice_providers import KyutaiTtsProvider, KyutaiSttProvider
 
 def configure_stdout() -> None:
     if hasattr(sys.stdout, "reconfigure"):
@@ -36,20 +37,14 @@ def play_audio(audio_bytes: bytes) -> None:
     sd.wait()
 
 
-def speak_windows_local(text: str) -> None:
-    clean_text = text.replace('"', "'").replace("\n", " ")
-    cmd = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        f'$synth.Speak("{clean_text}")'
-    )
-    subprocess.run(["powershell", "-NoProfile", "-Command", cmd], check=False, capture_output=True, text=True)
-
-
 from typing import AsyncGenerator
 
-async def speak_and_play(text_input: AsyncGenerator[str, None] | str, tts: SmallestAiTts, filler: FillerAudioController | None = None) -> None:
+# Global event for barge-in detection
+barge_in_event = asyncio.Event()
+
+async def speak_and_play(text_input: AsyncGenerator[str, None] | str, tts: KyutaiTtsProvider, filler: FillerAudioController | None = None) -> None:
     print(f"\n[AGENT] ", end="", flush=True)
+    barge_in_event.clear()
     
     if isinstance(text_input, str):
         async def _mock_stream():
@@ -68,158 +63,155 @@ async def speak_and_play(text_input: AsyncGenerator[str, None] | str, tts: Small
                 break
             tts_task, text_chunk = item
             try:
+                if barge_in_event.is_set():
+                    break
                 audio_bytes = await asyncio.wait_for(tts_task, timeout=20.0)
                 if first and filler:
                     await filler.stop()
                     first = False
+                
+                if barge_in_event.is_set():
+                    break
+                    
+                # We use a separate thread for sounddevice playback
+                # To support barge-in perfectly, we would need a stream with a callback
+                # For simplicity, we just check if barge_in is set before playing the chunk
+                # and sd.stop() when barge-in happens
                 await asyncio.to_thread(play_audio, audio_bytes)
+            except asyncio.CancelledError:
+                break
             except Exception as exc:
                 if first and filler:
                     await filler.stop()
                     first = False
-                print(f"\n[TTS FALLBACK] {type(exc).__name__}: {exc}. Using local Windows voice...")
-                await asyncio.to_thread(speak_windows_local, text_chunk)
-            audio_queue.task_done()
+                print(f"\n[TTS ERROR] {type(exc).__name__}: {exc}")
+            finally:
+                audio_queue.task_done()
             
     player_task = asyncio.create_task(audio_player())
     
     buffer = ""
-    async for token in stream:
-        buffer += token
-        print(token, end="", flush=True)
-        
-        while True:
-            match = re.search(r'([.,?!;:])(?=\s|$)', buffer)
-            if not match:
+    try:
+        async for token in stream:
+            if barge_in_event.is_set():
+                print("\n[BARGE-IN DETECTED, STOPPING SPEECH]", flush=True)
                 break
-            idx = match.end()
-            chunk = buffer[:idx].strip()
-            buffer = buffer[idx:].lstrip()
-            if chunk and len(re.sub(r'[^a-zA-Z0-9]', '', chunk)) > 1:
-                clean_chunk = re.sub(r'[*_#]', '', chunk) # Strip markdown
-                clean_chunk = re.sub(r'<[^>]+>', '', clean_chunk) # Strip leaked XML tool calls
+                
+            buffer += token
+            print(token, end="", flush=True)
+            
+            while True:
+                match = re.search(r'([.,?!;:])(?=\s|$)', buffer)
+                if not match:
+                    break
+                idx = match.end()
+                chunk = buffer[:idx].strip()
+                buffer = buffer[idx:].lstrip()
+                if chunk and len(re.sub(r'[^a-zA-Z0-9]', '', chunk)) > 1:
+                    clean_chunk = re.sub(r'[*_#]', '', chunk)
+                    clean_chunk = re.sub(r'<[^>]+>', '', clean_chunk)
+                    tts_task = asyncio.create_task(tts.synthesize(clean_chunk))
+                    await audio_queue.put((tts_task, clean_chunk))
+                    
+        if buffer.strip() and not barge_in_event.is_set():
+            chunk = buffer.strip()
+            if len(re.sub(r'[^a-zA-Z0-9]', '', chunk)) > 1:
+                clean_chunk = re.sub(r'[*_#]', '', chunk)
+                clean_chunk = re.sub(r'<[^>]+>', '', clean_chunk)
                 tts_task = asyncio.create_task(tts.synthesize(clean_chunk))
                 await audio_queue.put((tts_task, clean_chunk))
-                
-    if buffer.strip():
-        chunk = buffer.strip()
-        if len(re.sub(r'[^a-zA-Z0-9]', '', chunk)) > 1:
-            clean_chunk = re.sub(r'[*_#]', '', chunk) # Strip markdown
-            clean_chunk = re.sub(r'<[^>]+>', '', clean_chunk) # Strip leaked XML tool calls
-            tts_task = asyncio.create_task(tts.synthesize(clean_chunk))
-            await audio_queue.put((tts_task, clean_chunk))
-        
-    await audio_queue.put(None)
-    await player_task
+            
+        await audio_queue.put(None)
+        await player_task
+    except asyncio.CancelledError:
+        player_task.cancel()
+        sd.stop()
 
+# VAD Loading
+try:
+    vad_model, utils = torch.hub.load(repo_or_dir='snakers4/silero-vad', model='silero_vad', force_reload=False)
+    (get_speech_timestamps, save_audio, read_audio, VADIterator, collect_chunks) = utils
+except Exception as e:
+    print(f"Warning: silero-vad could not be loaded: {e}")
+    vad_model = None
 
-
-async def next_customer_turn(text_queue: list[str]) -> str:
+async def next_customer_turn(text_queue: list[str], stt_provider: KyutaiSttProvider) -> str:
     if text_queue:
         user_text = text_queue.pop(0)
         print(f"\n[CUSTOMER TEXT] {user_text}")
         return user_text
 
-    import websockets
-    import json
-    import sounddevice as sd
-    import numpy as np
+    if vad_model is None:
+        return ""
 
-    settings = get_settings()
-    if not settings.deepgram_api_key or settings.deepgram_api_key == "YOUR_DEEPGRAM_KEY_HERE":
-        raise RuntimeError("DEEPGRAM_API_KEY is missing from .env")
-
-    url = "wss://api.deepgram.com/v1/listen?model=nova-2&encoding=linear16&sample_rate=16000&endpointing=1000&interim_results=true"
-    headers = {"Authorization": f"Token {settings.deepgram_api_key}"}
-
-    final_transcript = ""
-    stop_event = asyncio.Event()
-    import time
-    last_speech_time = time.time()
+    sample_rate = 16000
+    chunk_size = 512
+    
+    stream = sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=chunk_size)
+    stream.start()
+    print(f"\r\033[K[MIC] Listening... (Speak now, auto-stops on silence)", flush=True)
+    
+    audio_buffer = []
     has_spoken = False
-
-    async def sender(ws):
-        nonlocal last_speech_time, has_spoken
-        stream = sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=480)
-        stream.start()
-        
-        print(f"\r\033[K[MIC] Listening... (Speak now, auto-stops on silence)", flush=True)
-        
-        try:
-            while not stop_event.is_set():
-                chunk, _ = await asyncio.to_thread(stream.read, 480)
-                await ws.send(chunk.tobytes())
-                
-                current_time = time.time()
-                if has_spoken:
-                    if current_time - last_speech_time > 1.8:
-                        print("\n[VAD] Silence detected — finishing listening...", flush=True)
-                        stop_event.set()
-                        break
-                else:
-                    if current_time - last_speech_time > 8.0:
-                        print("\n[VAD] No speech detected — timing out...", flush=True)
-                        stop_event.set()
-                        break
-        finally:
-            stream.stop()
-            stream.close()
-            try:
-                await ws.send(json.dumps({"type": "CloseStream"}))
-            except Exception:
-                pass
-
-    async def receiver(ws):
-        nonlocal final_transcript, last_speech_time, has_spoken
-        try:
-            while not stop_event.is_set():
-                msg = await ws.recv()
-                data = json.loads(msg)
-                if data.get("type") == "Results":
-                    is_final = data.get("is_final", False)
-                    alts = data.get("channel", {}).get("alternatives", [])
-                    if alts:
-                        sentence = alts[0].get("transcript", "")
-                        if sentence:
-                            has_spoken = True
-                            last_speech_time = time.time()
-                            print(f"\r\033[K[INTERIM] {sentence}", end="", flush=True)
-                        if is_final and sentence:
-                            final_transcript += sentence + " "
-                    if data.get("speech_final"):
-                        stop_event.set()
-                        break
-                elif data.get("type") in ("UtteranceEnd", "CloseStream"):
-                    break
-        except (asyncio.CancelledError, websockets.exceptions.ConnectionClosed):
-            pass
-
+    silence_frames = 0
+    max_silence_frames = int((sample_rate / chunk_size) * 1.5) # 1.5 seconds of silence
+    
     try:
-        async with websockets.connect(url, additional_headers=headers) as ws:
-            sender_task = asyncio.create_task(sender(ws))
-            receiver_task = asyncio.create_task(receiver(ws))
+        while True:
+            chunk, _ = await asyncio.to_thread(stream.read, chunk_size)
+            audio_buffer.append(chunk)
             
-            await sender_task # wait for silence
+            # Check VAD
+            tensor_chunk = torch.from_numpy(chunk.flatten())
+            speech_prob = vad_model(tensor_chunk, sample_rate).item()
             
-            try:
-                async with asyncio.timeout(2.0):
-                    await receiver_task # Wait for final Deepgram flush
-            except asyncio.TimeoutError:
-                pass
-            
-            stop_event.set()
-    except Exception as e:
-        print(f"\n[STT ERROR] {e}")
+            if speech_prob > 0.5:
+                if not has_spoken:
+                    print("\r\033[K[VAD] Speech started...", end="", flush=True)
+                    # Trigger barge-in if the agent was speaking
+                    barge_in_event.set()
+                    sd.stop() # stop any currently playing agent audio
+                has_spoken = True
+                silence_frames = 0
+            else:
+                if has_spoken:
+                    silence_frames += 1
+                    
+            if has_spoken and silence_frames > max_silence_frames:
+                print("\n[VAD] Silence detected — transcribing...", flush=True)
+                break
+                
+            if not has_spoken and len(audio_buffer) > (sample_rate / chunk_size) * 10:
+                print("\n[VAD] No speech detected for 10s — timing out...", flush=True)
+                break
+                
+    finally:
+        stream.stop()
+        stream.close()
 
-    print()
-    return final_transcript.strip()
+    if not has_spoken:
+        return ""
+
+    # Compile the audio buffer to bytes (WAV format) for STT
+    import io
+    import scipy.io.wavfile as wavfile
+    audio_np = np.concatenate(audio_buffer, axis=0)
+    audio_np = (audio_np * 32767).astype(np.int16) # Convert back to int16 for wav
+    
+    byte_io = io.BytesIO()
+    wavfile.write(byte_io, sample_rate, audio_np)
+    wav_bytes = byte_io.getvalue()
+    
+    print("[STT] Running Kyutai STT-1B inference...", flush=True)
+    transcript = await stt_provider.transcribe_audio_chunk(wav_bytes)
+    return transcript.strip()
 
 
 async def build_tool_broker(use_mock: bool, stack: AsyncExitStack) -> ToolBroker:
     settings = get_settings()
     filler = FillerAudioController(settings.voiceiq_filler_audio_dir, enabled=False)
     
-    print("[TOOLS] Using Sales Mock tools. No real CRM MCP will be written yet.")
+    print("[TOOLS] Using Sales Mock tools.")
     return ToolBroker(MockSalesTools(), filler)
 
 
@@ -246,14 +238,15 @@ async def run_live_call(mode: str = "inbound", use_mock: bool = False, text_turn
         else:
             agent = InboundSalesOrchestrator(tools)
             
-        tts = await stack.enter_async_context(SmallestAiTts(settings))
+        tts = await stack.enter_async_context(KyutaiTtsProvider(settings))
+        stt = await stack.enter_async_context(KyutaiSttProvider(settings))
 
         await speak_and_play(await agent.start(), tts)
 
         empty_turns = 0
         while True:
             try:
-                user_text = await next_customer_turn(text_queue)
+                user_text = await next_customer_turn(text_queue, stt)
             except Exception as exc:
                 print(f"[STT WARNING] {type(exc).__name__}: {exc}")
                 await speak_and_play("I'm sorry, I couldn't hear that clearly. Could you repeat that?", tts)
@@ -277,14 +270,13 @@ async def run_live_call(mode: str = "inbound", use_mock: bool = False, text_turn
             await tools.filler.start("generic")
             response_stream = agent.handle_user_turn_stream(user_text)
             await speak_and_play(response_stream, tts, filler=tools.filler)
-            print() # add a newline after the stream is done
+            print()
 
     print("\n[CALL ENDED]")
     print("=" * 68)
 
 
 def main() -> None:
-    import argparse
     parser = argparse.ArgumentParser(description="VoiceIQ Live Sales Voice Agent")
     parser.add_argument(
         "--mode",
@@ -309,4 +301,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

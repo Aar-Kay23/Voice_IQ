@@ -186,9 +186,8 @@ class OutboundSalesOrchestrator(BaseSalesOrchestrator):
         name = self.context.lead.name
         greeting = (
             f"Hey {name}! This is Raj calling from Prismberry. "
-            f"We just shipped Agent IQ, our enterprise AI agent platform that takes teams from AI pilot to full production — "
-            f"LangGraph runtime, native MCP tool integrations, cost controls, the works. "
-            f"I think it could be pretty relevant for what you're building. Have I caught you at an okay time for 30 seconds?"
+            f"We just shipped Agent IQ, our enterprise AI agent platform "
+            f"Have I caught you at an okay time for 30 seconds?"
         )
         self.messages.append({"role": "assistant", "content": greeting})
         return greeting

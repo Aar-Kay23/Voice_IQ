@@ -1,60 +1,16 @@
 from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, AsyncGenerator
 
-import httpx
 from openai import AsyncOpenAI
-
 from voiceiq.config import Settings
+import torch
 
-
-@dataclass
-class SarvamSaarasStt:
-    settings: Settings
-    _client: httpx.AsyncClient | None = field(default=None, init=False, repr=False)
-
-    async def __aenter__(self) -> SarvamSaarasStt:
-        await self.connect()
-        return self
-
-    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
-        await self.close()
-
-    async def connect(self) -> None:
-        if self._client is None:
-            self._client = httpx.AsyncClient(timeout=20.0)
-
-    async def close(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-        self._client = None
-
-    async def transcribe_file_ws(self, audio_bytes: bytes) -> str:
-        # Sarvam saaras:v3 streaming over WS currently does not return text messages until close/REST fallback.
-        # Using persistent HTTP/2 REST connection (`transcribe_file`) returns cleanly in ~400ms without timeout.
-        return await self.transcribe_file(audio_bytes)
-
-    async def transcribe_file(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:
-        if not self.settings.sarvam_api_key:
-            raise RuntimeError("SARVAM_API_KEY is not configured")
-        await self.connect()
-        if self._client is None:
-            raise RuntimeError("Sarvam client is not connected")
-        stt_model = self.settings.sarvam_stt_model
-        if stt_model in ("saaras:v1", "saaras:v2"):
-            stt_model = "saaras:v3"
-        response = await self._client.post(
-            "https://api.sarvam.ai/speech-to-text",
-            headers={"api-subscription-key": self.settings.sarvam_api_key},
-            files={"file": ("audio.wav", audio_bytes, mime_type)},
-            data={"model": stt_model},
-        )
-        if response.is_error:
-            raise RuntimeError(f"Sarvam STT error ({response.status_code}): {response.text}")
-        payload = response.json()
-        return str(payload.get("transcript") or payload.get("text") or "")
-
+try:
+    from pocket_tts import TTSModel
+except ImportError:
+    TTSModel = None
 
 @dataclass
 class OpenAiTurnLlm:
@@ -63,7 +19,6 @@ class OpenAiTurnLlm:
     _model: str = field(default="", init=False, repr=False)
 
     def __post_init__(self) -> None:
-        # Groq is prioritized: ~2× faster TTFT for short conversational turns
         if self.settings.groq_api_key:
             self._client = AsyncOpenAI(
                 api_key=self.settings.groq_api_key,
@@ -106,8 +61,6 @@ class OpenAiTurnLlm:
             timeout=12.0,
         )
         return response.choices[0].message
-
-    from typing import AsyncGenerator
 
     async def chat_stream_with_tools(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> AsyncGenerator[str | dict[str, Any], None]:
         if self._client is None:
@@ -152,147 +105,126 @@ class OpenAiTurnLlm:
             print(f"\n[LLM API ERROR] Stream interrupted: {e}")
 
 
-
 @dataclass
-class SmallestAiTts:
+class KyutaiTtsProvider:
     settings: Settings
-    _client: httpx.AsyncClient | None = field(default=None, init=False, repr=False)
-    _cache: dict[str, bytes] = field(default_factory=dict, init=False, repr=False)
-    _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(5), init=False, repr=False)
+    _tts: Any = field(default=None, init=False, repr=False)
 
-    async def __aenter__(self) -> SmallestAiTts:
-        await self.connect()
+    def __post_init__(self):
+        if TTSModel is None:
+            raise RuntimeError("pocket_tts is not installed.")
+        # Load pocket TTS (it downloads weights if necessary)
+        self._tts = TTSModel.load_model()
+    
+    async def __aenter__(self) -> KyutaiTtsProvider:
         return self
 
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
-        await self.close()
-
-    async def connect(self) -> None:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(25.0, connect=5.0),
-                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
-            )
-
-    async def close(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-        self._client = None
+        pass
 
     async def synthesize(self, text: str) -> bytes:
-        if not self.settings.smallest_api_key:
-            raise RuntimeError("SMALLEST_API_KEY is not configured")
-        if text in self._cache:
-            return self._cache[text]
+        """Synchronously generates audio via to_thread"""
+        def _generate():
+            model_state = self._tts.get_state_for_audio_prompt("alba")
+            audio_tensor = self._tts.generate_audio(model_state, text)
+            import io
+            import scipy.io.wavfile as wavfile
+            audio_np = audio_tensor.cpu().numpy()
+            if audio_np.ndim > 1:
+                audio_np = audio_np.squeeze()
+            byte_io = io.BytesIO()
+            wavfile.write(byte_io, getattr(self._tts, 'sample_rate', 24000), audio_np)
+            return byte_io.getvalue()
+            
+        return await asyncio.to_thread(_generate)
 
-        voice_id = (self.settings.smallest_tts_voice or "kaustubh").lower().strip()
-        if voice_id in ("thunder", "aravind"):
-            voice_id = "kaustubh"
-        tts_model = getattr(self.settings, "smallest_tts_model", "lightning-v3.1") or "lightning-v3.1"
-        url_model = tts_model.replace("_", "-")
-        json_model = tts_model.replace("-", "_")
-
-        async with self._sem:
-            last_err: Exception | None = None
-            for attempt in range(3):
-                try:
-                    await self.connect()
-                    if self._client is None:
-                        raise RuntimeError("Smallest AI client is not connected")
-                    response = await self._client.post(
-                        f"https://api.smallest.ai/waves/v1/{url_model}/get_speech",
-                        headers={"Authorization": f"Bearer {self.settings.smallest_api_key}"},
-                        json={
-                            "text": text,
-                            "voice_id": voice_id,
-                            "model": json_model,
-                            "output_format": "wav",
-                            "speed": 1.0,
-                            "sample_rate": 24000,
-                        },
-                    )
-                    if response.is_error:
-                        raise RuntimeError(f"Smallest AI error ({response.status_code}): {response.text}")
-                    audio = response.content
-                    if len(text) <= 180:
-                        self._cache[text] = audio
-                    return audio
-                except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError, httpx.PoolTimeout, RuntimeError) as exc:
-                    last_err = exc
-                    await self.close()
-                    if attempt < 2:
-                        await asyncio.sleep(0.15 * (2 ** attempt))
-            raise last_err or RuntimeError("Failed to synthesize audio from Smallest AI")
 
 
 @dataclass
-class SmallestAiStreamingTts:
-    """WebSocket-based streaming TTS for sub-100ms TTFA.
-    
-    Uses wss://api.smallest.ai/waves/v1/tts/live to stream raw PCM
-    audio chunks in real-time as they are generated.
-    """
+class KyutaiSttProvider:
     settings: Settings
-    _ws: Any = field(default=None, init=False, repr=False)
-    _voice_id: str = field(default="kaustubh", init=False, repr=False)
+    _mimi: Any = field(default=None, init=False, repr=False)
+    _lm: Any = field(default=None, init=False, repr=False)
+    _checkpoint_info: Any = field(default=None, init=False, repr=False)
+    _text_tokenizer: Any = field(default=None, init=False, repr=False)
+    _device: str = field(default="cpu", init=False, repr=False)
 
-    async def connect(self, voice_id: str | None = None) -> None:
-        """Open a new WS connection. Smallest AI Waves WS expects 1 synthesis per connection."""
-        self._voice_id = (voice_id or self.settings.smallest_tts_voice or "kaustubh").lower().strip()
-        if self._voice_id in ("thunder", "aravind"):
-            self._voice_id = "kaustubh"
-        
-        await self.close()
-        
-        import websockets
-        url = "wss://api.smallest.ai/waves/v1/tts/live?timeout=120"
-        headers = {"Authorization": f"Bearer {self.settings.smallest_api_key}"}
-        self._ws = await websockets.connect(url, additional_headers=headers)
+    async def __aenter__(self) -> KyutaiSttProvider:
+        print("\n[STT] Loading Kyutai STT-1B model into memory (this takes ~15 seconds on boot)...", flush=True)
+        def _load():
+            from moshi.models import loaders
+            import torch
+            import os
+            # Disable inductor to prevent cl.exe missing error on Windows
+            os.environ["TORCHDYNAMO_DISABLE"] = "1"
+            
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            checkpoint_info = loaders.CheckpointInfo.from_hf_repo(
+                "kyutai/stt-1b-en_fr", None, None, None, None
+            )
+            mimi = checkpoint_info.get_mimi(device=device)
+            text_tokenizer = checkpoint_info.get_text_tokenizer()
+            lm = checkpoint_info.get_moshi(device=device, dtype=torch.float32 if device=="cpu" else torch.bfloat16)
+            
+            return mimi, lm, checkpoint_info, text_tokenizer, device
 
-    async def close(self) -> None:
-        if self._ws is not None:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
-            self._ws = None
-
-    async def __aenter__(self) -> SmallestAiStreamingTts:
+        self._mimi, self._lm, self._checkpoint_info, self._text_tokenizer, self._device = await asyncio.to_thread(_load)
+        print("[STT] Kyutai STT-1B model loaded successfully!", flush=True)
         return self
 
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
-        await self.close()
+        pass
 
-    from typing import AsyncGenerator
-
-    async def stream_speech(self, text: str) -> AsyncGenerator[bytes, None]:
-        """Send text to Smallest AI WS and yield raw PCM audio chunks."""
-        import json as _json
-        await self.connect()
-        
-        tts_model = getattr(self.settings, "smallest_tts_model", "lightning-v3.1") or "lightning-v3.1"
-        
-        payload = {
-            "text": text,
-            "voice_id": self._voice_id,
-            "model": tts_model.replace("-", "_"),
-            "sample_rate": 24000,
-            "speed": 1.0,
-        }
-        try:
-            await self._ws.send(_json.dumps(payload))
+    async def transcribe_audio_chunk(self, audio_data: bytes) -> str:
+        def _transcribe():
+            import torch
+            import tempfile
+            import os
+            import sphn
+            from moshi.run_inference import InferenceState
             
-            # Receive audio chunks until we get a text control message
-            # indicating the synthesis is complete
-            async for message in self._ws:
-                if isinstance(message, bytes):
-                    yield message
-                else:
-                    # Control/status message (JSON) — synthesis done for this text
-                    break
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                f.write(audio_data)
+                fname = f.name
+            
+            try:
+                # Read and automatically resample to 24000
+                in_pcms, _ = sphn.read(fname, sample_rate=self._mimi.sample_rate)
+                in_pcms = torch.from_numpy(in_pcms).to(device=self._device)
+                in_pcms = in_pcms[None, 0:1].expand(1, -1, -1)
+                
+                # Instantiate a fresh InferenceState to clear previous conversational context
+                state = InferenceState(
+                    self._checkpoint_info,
+                    self._mimi,
+                    self._text_tokenizer,
+                    self._lm,
+                    1, # batch size
+                    1.0, # cfg_coef
+                    self._device,
+                    **self._checkpoint_info.lm_gen_config,
+                )
+                
+                class CapturePrinter:
+                    def __init__(self):
+                        self.text = ""
+                    def print_token(self, token_text):
+                        self.text += token_text
+                    def print_header(self, *args, **kwargs):
+                        pass
+                    def log(self, *args, **kwargs):
+                        pass
+                        
+                capture_printer = CapturePrinter()
+                state.printer = capture_printer
+                
+                _ = state.run(in_pcms)
+                return capture_printer.text.strip()
+            finally:
+                os.remove(fname)
+                
+        try:
+            return await asyncio.to_thread(_transcribe)
         except Exception as e:
-            raise RuntimeError(f"Smallest AI streaming TTS error: {e}")
-        finally:
-            await self.close()
-
-
+            print(f"[STT Error] {e}")
+            return ""

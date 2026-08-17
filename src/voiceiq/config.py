@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o"
 
     groq_api_key: str | None = None
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "llama-3.1-8b-instant"
 
     sarvam_api_key: str | None = None
     sarvam_stt_model: str = "saaras:v3"
@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     smallest_tts_model: str = "lightning-v3.1"
 
     deepgram_api_key: str | None = None
+
+    huggingface_api_key: str | None = None
 
     voiceiq_filler_audio_dir: Path = Field(default=Path("assets/filler"))
 
