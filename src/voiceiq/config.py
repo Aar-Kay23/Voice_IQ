@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o"
 
     groq_api_key: str | None = None
-    groq_model: str = "llama-3.1-8b-instant"
+    groq_model: str = "llama3-8b-8192"
 
     sarvam_api_key: str | None = None
     sarvam_stt_model: str = "saaras:v3"

@@ -154,7 +154,7 @@ async def next_customer_turn(text_queue: list[str], stt_provider: KyutaiSttProvi
     audio_buffer = []
     has_spoken = False
     silence_frames = 0
-    max_silence_frames = int((sample_rate / chunk_size) * 1.5) # 1.5 seconds of silence
+    max_silence_frames = int((sample_rate / chunk_size) * 0.6) # 0.6 seconds of silence
     
     try:
         while True:

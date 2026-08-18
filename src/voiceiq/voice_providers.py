@@ -238,3 +238,72 @@ class KyutaiSttProvider:
         except Exception as e:
             print(f"[STT Error] {e}")
             return ""
+class MoshiStream:
+    def __init__(self, provider: 'KyutaiSttProvider'):
+        self.provider = provider
+        import torch
+        import torchaudio
+        from moshi.run_inference import InferenceState
+        
+        self.device = provider._device
+        self.resampler = torchaudio.transforms.Resample(16000, 24000).to(self.device)
+        self.audio_buffer = torch.empty((1, 1, 0), device=self.device)
+        
+        # Clear previous state
+        if hasattr(provider._mimi, '_stop_streaming'):
+            provider._mimi._stop_streaming()
+        if hasattr(provider._lm, '_stop_streaming'):
+            provider._lm._stop_streaming()
+            
+        self.state = InferenceState(
+            provider._checkpoint_info,
+            provider._mimi,
+            provider._text_tokenizer,
+            provider._lm,
+            1, 1.0, self.device,
+            **provider._checkpoint_info.lm_gen_config
+        )
+        self.frame_size = int(provider._mimi.sample_rate / provider._mimi.frame_rate)
+        self.transcript = ""
+        
+        class CapturePrinter:
+            def __init__(self, parent):
+                self.parent = parent
+            def print_token(self, token_text):
+                self.parent.transcript += token_text
+            def print_header(self, *args, **kwargs): pass
+            def log(self, *args, **kwargs): pass
+            
+        self.printer = CapturePrinter(self)
+        self.state.printer = self.printer
+
+    def push_audio(self, pcm_16k_np) -> str:
+        """Push a numpy array of 16kHz float32 audio. Returns the current transcript."""
+        import torch
+        chunk_16k = torch.from_numpy(pcm_16k_np).to(self.device, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+        chunk_24k = self.resampler(chunk_16k)
+        self.audio_buffer = torch.cat([self.audio_buffer, chunk_24k], dim=-1)
+        
+        while self.audio_buffer.shape[-1] >= self.frame_size:
+            frame = self.audio_buffer[:, :, :self.frame_size]
+            self.audio_buffer = self.audio_buffer[:, :, self.frame_size:]
+            self.state.run(frame)
+            
+        return self.transcript.strip()
+
+    def end_stream(self) -> str:
+        # Flush remaining buffer with padding
+        import torch
+        if self.audio_buffer.shape[-1] > 0:
+            pad_size = self.frame_size - self.audio_buffer.shape[-1]
+            pad = torch.zeros((1, 1, pad_size), device=self.device)
+            frame = torch.cat([self.audio_buffer, pad], dim=-1)
+            self.state.run(frame)
+            self.audio_buffer = torch.empty((1, 1, 0), device=self.device)
+        return self.transcript.strip()
+
+    async def start_stream(self) -> 'MoshiStream':
+        def _create():
+            return MoshiStream(self)
+        import asyncio
+        return await asyncio.to_thread(_create)

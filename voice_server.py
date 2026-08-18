@@ -48,7 +48,7 @@ async def build_tool_broker(use_mock: bool, stack: AsyncExitStack, websocket: We
     print("[TOOLS] Using Sales Mock tools.")
     from voiceiq.filler import FillerAudioController
     settings = get_settings()
-    filler = FillerAudioController(settings.voiceiq_filler_audio_dir, websocket=websocket, enabled=True, delay_seconds=0.1)
+    filler = FillerAudioController(settings.voiceiq_filler_audio_dir, websocket=websocket, enabled=False, delay_seconds=0.1)
     return ToolBroker(MockSalesTools(), filler)
 
 
@@ -80,7 +80,8 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
         audio_buffer = []
         sample_rate = 16000
         chunk_size = 512 # frames
-        max_silence_frames = int((sample_rate / chunk_size) * 1.5)
+        # Wait 0.6 seconds of silence before deciding the user is finished speaking (drastically lowers perceived STT latency)
+        max_silence_frames = int((sample_rate / chunk_size) * 0.6)
         
         byte_buffer = bytearray()
         
@@ -111,21 +112,29 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
                                 if not has_spoken:
                                     print("\r\033[K[VAD] Speech detected! (Barge-in)", flush=True)
                                     barge_in_event.set()
+                                    if len(audio_buffer) > 0:
+                                        full_audio_np = np.concatenate(audio_buffer, axis=0)
+                                    else:
+                                        full_audio_np = chunk_np
+                                    await incoming_audio_queue.put(("start_speech", full_audio_np))
+                                    audio_buffer = []
+                                else:
+                                    await incoming_audio_queue.put(("audio_chunk", chunk_np))
+                                    
                                 has_spoken = True
                                 silence_frames = 0
                             else:
                                 if has_spoken:
                                     silence_frames += 1
+                                    await incoming_audio_queue.put(("audio_chunk", chunk_np))
+                                else:
+                                    # Keep a rolling buffer of 10 chunks (~0.32s) before speech
+                                    if len(audio_buffer) > 10:
+                                        audio_buffer.pop(0)
                                     
                             if has_spoken and silence_frames > max_silence_frames:
-                                print("\n[VAD] Silence detected — transcribing...", flush=True)
-                                full_audio_np = np.concatenate(audio_buffer, axis=0)
-                                full_audio_np = (full_audio_np * 32767).astype(np.int16)
-                                
-                                byte_io = io.BytesIO()
-                                wavfile.write(byte_io, sample_rate, full_audio_np)
-                                
-                                await incoming_audio_queue.put(byte_io.getvalue())
+                                print("\n[VAD] Silence detected — finishing transcript...", flush=True)
+                                await incoming_audio_queue.put(("end_speech", None))
                                 
                                 audio_buffer = []
                                 has_spoken = False
@@ -249,41 +258,56 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
 
             await speak_and_stream(await agent.start(), tools_ref=tools)
 
+            moshi_stream = None
+            
             while True:
-                # Wait for next audio chunk from client
-                audio_bytes = await incoming_audio_queue.get()
-                if audio_bytes is None:
+                # Wait for next event from receive_loop
+                event = await incoming_audio_queue.get()
+                if event is None:
                     break # Client disconnected
                 
-                print("\n[STT] Audio received. Running inference...", flush=True)
+                msg_type, payload = event
                 
-                # Start filler to mask STT/LLM latency
-                await tools.filler.start("generic")
-                
-                user_text = await stt.transcribe_audio_chunk(audio_bytes)
-                
-                if not user_text:
-                    await tools.filler.stop()
-                    await speak_and_stream("I didn't hear anything. Please go ahead.", tools_ref=tools)
-                    continue
-                
-                print(f"[CUSTOMER] {user_text}")
-                try:
-                    await websocket.send_json({"type": "customer_text", "text": user_text})
-                except Exception:
-                    pass
+                if msg_type == "start_speech":
+                    # Start filler since they started speaking? No, filler is for agent thinking.
+                    moshi_stream = await stt.start_stream()
+                    await asyncio.to_thread(moshi_stream.push_audio, payload)
                     
-                if user_text.lower() in {"exit", "quit", "bye", "hang up", "thank you bye"}:
-                    await speak_and_stream("Thank you for calling, have a good day.", tools_ref=tools)
-                    break
-                
-                # LLM + TTS
-                response_stream = agent.handle_user_turn_stream(user_text)
-                await speak_and_stream(response_stream, tools_ref=tools)
-                
-                # Ensure filler is stopped just in case
-                await tools.filler.stop()
-                print()
+                elif msg_type == "audio_chunk":
+                    if moshi_stream:
+                        transcript = await asyncio.to_thread(moshi_stream.push_audio, payload)
+                        # Could send interim transcript here to frontend if we wanted
+                        if transcript:
+                            try:
+                                await websocket.send_json({"type": "interim_text", "text": transcript})
+                            except Exception:
+                                pass
+                        
+                elif msg_type == "end_speech":
+                    if moshi_stream:
+                        # Wait for the final padding and EOS processing
+                        user_text = await asyncio.to_thread(moshi_stream.end_stream)
+                        moshi_stream = None
+                        
+                        if not user_text:
+                            await speak_and_stream("I didn't hear anything. Please go ahead.", tools_ref=tools)
+                            continue
+                        
+                        print(f"[CUSTOMER] {user_text}")
+                        try:
+                            await websocket.send_json({"type": "customer_text", "text": user_text})
+                        except Exception:
+                            pass
+                            
+                        if user_text.lower() in {"exit", "quit", "bye", "hang up", "thank you bye"}:
+                            await speak_and_stream("Thank you for calling, have a good day.", tools_ref=tools)
+                            break
+                        
+                        # LLM + TTS
+                        response_stream = agent.handle_user_turn_stream(user_text)
+                        await speak_and_stream(response_stream, tools_ref=tools)
+                        
+                        print()
     finally:
         recv_task.cancel()
         print("\n[CALL ENDED]")
