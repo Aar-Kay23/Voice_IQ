@@ -44,11 +44,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-async def build_tool_broker(use_mock: bool, stack: AsyncExitStack) -> ToolBroker:
+async def build_tool_broker(use_mock: bool, stack: AsyncExitStack, websocket: WebSocket = None) -> ToolBroker:
     print("[TOOLS] Using Sales Mock tools.")
     from voiceiq.filler import FillerAudioController
     settings = get_settings()
-    filler = FillerAudioController(settings.voiceiq_filler_audio_dir, enabled=False)
+    filler = FillerAudioController(settings.voiceiq_filler_audio_dir, websocket=websocket, enabled=True, delay_seconds=0.1)
     return ToolBroker(MockSalesTools(), filler)
 
 
@@ -67,16 +67,17 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
 
     # Receive task loop
     incoming_audio_queue = asyncio.Queue()
+    has_spoken = False
+    silence_frames = 0
 
     async def receive_loop():
+        nonlocal has_spoken, silence_frames
         import numpy as np
         import torch
         import io
         import scipy.io.wavfile as wavfile
         
         audio_buffer = []
-        has_spoken = False
-        silence_frames = 0
         sample_rate = 16000
         chunk_size = 512 # frames
         max_silence_frames = int((sample_rate / chunk_size) * 1.5)
@@ -138,9 +139,15 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
 
     recv_task = asyncio.create_task(receive_loop())
 
-    async def speak_and_stream(text_input: AsyncGenerator[str, None] | str) -> None:
-        print(f"\n[AGENT] ", end="", flush=True)
+    async def speak_and_stream(text_input: AsyncGenerator[str, None] | str, tools_ref=None) -> None:
+        nonlocal has_spoken, silence_frames
+        
+        # Reset VAD state so it doesn't immediately barge-in on itself
+        has_spoken = False
+        silence_frames = 0
         barge_in_event.clear()
+        
+        print(f"\n[AGENT] ", end="", flush=True)
         
         if isinstance(text_input, str):
             async def _mock_stream(): yield text_input
@@ -177,9 +184,15 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
 
         sender_task = asyncio.create_task(tts_sender())
         buffer = ""
+        first_token_received = False
         
         try:
             async for token in stream:
+                if not first_token_received:
+                    first_token_received = True
+                    if tools_ref and hasattr(tools_ref, 'filler'):
+                        await tools_ref.filler.stop()
+                        
                 if barge_in_event.is_set():
                     print(" [INTERRUPTED]", flush=True)
                     break
@@ -221,7 +234,7 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
 
     try:
         async with AsyncExitStack() as stack:
-            tools = await build_tool_broker(use_mock=use_mock, stack=stack)
+            tools = await build_tool_broker(use_mock=use_mock, stack=stack, websocket=websocket)
             
             if mode == "outbound":
                 lead = LeadProfile(
@@ -234,7 +247,7 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
             else:
                 agent = InboundSalesOrchestrator(tools)
 
-            await speak_and_stream(await agent.start())
+            await speak_and_stream(await agent.start(), tools_ref=tools)
 
             while True:
                 # Wait for next audio chunk from client
@@ -243,10 +256,15 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
                     break # Client disconnected
                 
                 print("\n[STT] Audio received. Running inference...", flush=True)
+                
+                # Start filler to mask STT/LLM latency
+                await tools.filler.start("generic")
+                
                 user_text = await stt.transcribe_audio_chunk(audio_bytes)
                 
                 if not user_text:
-                    await speak_and_stream("I didn't hear anything. Please go ahead.")
+                    await tools.filler.stop()
+                    await speak_and_stream("I didn't hear anything. Please go ahead.", tools_ref=tools)
                     continue
                 
                 print(f"[CUSTOMER] {user_text}")
@@ -256,11 +274,15 @@ async def websocket_endpoint(websocket: WebSocket, mode: str = "outbound", use_m
                     pass
                     
                 if user_text.lower() in {"exit", "quit", "bye", "hang up", "thank you bye"}:
-                    await speak_and_stream("Thank you for calling, have a good day.")
+                    await speak_and_stream("Thank you for calling, have a good day.", tools_ref=tools)
                     break
                 
+                # LLM + TTS
                 response_stream = agent.handle_user_turn_stream(user_text)
-                await speak_and_stream(response_stream)
+                await speak_and_stream(response_stream, tools_ref=tools)
+                
+                # Ensure filler is stopped just in case
+                await tools.filler.stop()
                 print()
     finally:
         recv_task.cancel()

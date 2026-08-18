@@ -197,6 +197,12 @@ class KyutaiSttProvider:
                 in_pcms = torch.from_numpy(in_pcms).to(device=self._device)
                 in_pcms = in_pcms[None, 0:1].expand(1, -1, -1)
                 
+                # Clear previous streaming state before creating InferenceState
+                if hasattr(self._mimi, '_stop_streaming'):
+                    self._mimi._stop_streaming()
+                if hasattr(self._lm, '_stop_streaming'):
+                    self._lm._stop_streaming()
+                
                 # Instantiate a fresh InferenceState to clear previous conversational context
                 state = InferenceState(
                     self._checkpoint_info,

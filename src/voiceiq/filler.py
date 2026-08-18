@@ -9,6 +9,8 @@ from typing import AsyncIterator
 import sounddevice as sd
 import soundfile as sf
 
+import soundfile as sf
+from fastapi import WebSocket
 
 class FillerAudioController:
     """Play short contextual filler only when a tool call is actually slow."""
@@ -24,11 +26,13 @@ class FillerAudioController:
     def __init__(
         self,
         audio_dir: Path,
+        websocket: WebSocket | None = None,
         enabled: bool = True,
         delay_seconds: float = 0.45,
         cooldown_seconds: float = 2.75,
     ) -> None:
         self.audio_dir = audio_dir
+        self.websocket = websocket
         self.enabled = enabled
         self.delay_seconds = delay_seconds
         self.cooldown_seconds = cooldown_seconds
@@ -67,10 +71,8 @@ class FillerAudioController:
         if self._pending_task is not None:
             self._pending_task.cancel()
             self._pending_task = None
-        try:
-            await asyncio.to_thread(sd.stop)
-        except Exception:
-            pass
+        # With WebSocket, we don't have a direct way to abort playing an in-flight chunk 
+        # on the client easily, but we cancel the task so no future chunks are sent.
 
     @asynccontextmanager
     async def while_tool_runs(self, hint: str = "generic") -> AsyncIterator[None]:
@@ -98,7 +100,10 @@ class FillerAudioController:
                 return
             self._played_this_turn = True
             print(f"[filler] {clip.name}")
-            await asyncio.to_thread(play_clip, clip)
+            if self.websocket:
+                await play_clip_to_websocket(clip, self.websocket)
+            else:
+                await asyncio.to_thread(play_clip, clip)
             self._start_cooldown_reset(turn_generation)
         except asyncio.CancelledError:
             return
@@ -126,8 +131,23 @@ class FillerAudioController:
 
 def play_clip(path: Path) -> None:
     try:
+        import sounddevice as sd
         data, samplerate = sf.read(io.BytesIO(path.read_bytes()))
         sd.play(data, samplerate)
         sd.wait()
     except Exception:
         pass
+
+async def play_clip_to_websocket(path: Path, websocket: WebSocket) -> None:
+    try:
+        import numpy as np
+        data, samplerate = sf.read(io.BytesIO(path.read_bytes()))
+        # Convert to Int16 PCM if not already
+        if data.dtype != np.int16:
+            # sf.read returns float64 by default
+            data = (data * 32767).astype(np.int16)
+        
+        # Send raw bytes to websocket
+        await websocket.send_bytes(data.tobytes())
+    except Exception as e:
+        print(f"[filler error] {e}")
